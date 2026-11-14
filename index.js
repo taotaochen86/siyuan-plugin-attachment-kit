@@ -910,6 +910,336 @@ function humanSize(bytes) {
   return (b / 1073741824).toFixed(2) + " GB";
 }
 
+/* ============================ 图片右键编辑 ============================ */
+
+// 浏览器 canvas 能编码输出的静态格式；GIF 动图 / SVG / BMP / TIFF / AVIF 不挂编辑菜单
+const RE_EDITABLE_IMG_EXT = /\.(png|jpe?g|webp)$/i;
+
+function mimeOfImage(fileName) {
+  const ext = (safeExt(fileName) || "").toLowerCase();
+  if (ext === ".png") return "image/png";
+  if (ext === ".jpg" || ext === ".jpeg") return "image/jpeg";
+  if (ext === ".webp") return "image/webp";
+  return "image/png";
+}
+
+function clampNum(v, lo, hi) { return Math.min(hi, Math.max(lo, v)); }
+
+function escapeHtml(s) {
+  return String(s == null ? "" : s)
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+/**
+ * 从 <img src> 解析本地 assets 文件名。
+ * 绝对地址只认本机思源服务（127.0.0.1 / localhost / 0.0.0.0），外部网络图返回 null，放行原生右键。
+ * 返回 { fileName, abs }；非本地资源返回 null。
+ */
+function localAssetFromImg(img) {
+  const src = img && img.getAttribute ? img.getAttribute("src") : "";
+  let raw = String(src || "").trim();
+  if (!raw) return null;
+  if (/^https?:\/\//i.test(raw)) {
+    let host = "";
+    try { host = new URL(raw).host; } catch (e) { return null; }
+    if (!/^(127\.0\.0\.1|localhost|0\.0\.0\.0)(:\d+)?$/.test(host)) return null;
+    try { raw = new URL(raw).pathname; } catch (e) { return null; }
+  }
+  raw = raw.split("?")[0].split("#")[0];
+  try { raw = decodeURIComponent(raw); } catch (e) { /* 畸形 % 原样保留 */ }
+  const m = raw.match(/^\/?assets\/([^)"'\n>]+)$/);
+  if (!m) return null;
+  const fileName = m[1];
+  return { fileName, abs: path.join(workspaceAssetsDir(), fileName) };
+}
+
+// 保存后刷新编辑器里同名图片的显示：src 加一次性查询串，只影响显示 URL，不改文档引用
+function refreshImgDisplay(fileName) {
+  const imgs = document.querySelectorAll(".protyle img");
+  imgs.forEach((i) => {
+    const f = (localAssetFromImg(i) || {}).fileName;
+    if (f === fileName) {
+      const s = i.getAttribute("src") || "";
+      i.setAttribute("src", s + (s.indexOf("?") >= 0 ? "&" : "?") + "v=" + Date.now());
+    }
+  });
+}
+
+/* 图片不另起自绘浮层：监听思源 eventBus 的 open-menu-image 事件，
+   把「编辑图片…」追加进原生图片右键菜单（见插件类 handleImageMenu）；
+   非本地 / 不可编辑格式 / 文件缺失时不加项，原生菜单保持原样、不被拦截。 */
+
+/* ---------- 图片编辑弹窗 ---------- */
+
+let editorEls = null;
+
+function closeEditor() {
+  if (!editorEls) return;
+  if (editorEls.onKey) document.removeEventListener("keydown", editorEls.onKey, true);
+  if (editorEls.url) { try { URL.revokeObjectURL(editorEls.url); } catch (e) { /* ignore */ } }
+  if (editorEls.mask.parentNode) editorEls.mask.parentNode.removeChild(editorEls.mask);
+  editorEls = null;
+}
+
+function openImageEditor(info) {
+  let origBuf;
+  try { origBuf = fs.readFileSync(info.abs); }
+  catch (e) { showMessage("读取图片失败：" + ((e && e.message) || e), 6000, "error"); return; }
+
+  const mime = mimeOfImage(info.fileName);
+  const blob = new Blob([origBuf], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const img = new Image();
+
+  img.onload = () => buildEditor(info, img, url, origBuf, mime);
+  img.onerror = () => {
+    URL.revokeObjectURL(url);
+    showMessage("图片无法在浏览器里解码（GIF / SVG / 动图请用外部工具处理）", 6000, "error");
+  };
+  img.src = url;
+}
+
+function buildEditor(info, img, url, origBuf, mime) {
+  closeEditor();
+
+  const state = {
+    img, rotation: 0, crop: null,
+    rotated: null, rotatedW: 0, rotatedH: 0,
+    scale: 1, drag: null,
+  };
+
+  const mask = document.createElement("div");
+  mask.className = "aa-imgeditor__mask";
+  mask.innerHTML =
+    `<div class="aa-imgeditor" role="dialog" aria-label="图片编辑">` +
+      `<div class="aa-imgeditor__head">` +
+        `<div class="aa-imgeditor__title" title="${escapeHtml(info.fileName)}">${escapeHtml(info.fileName)}</div>` +
+        `<button class="aa-imgeditor__x" data-role="close" title="关闭">×</button>` +
+      `</div>` +
+      `<div class="aa-imgeditor__toolbar">` +
+        `<button class="aa-imgeditor__btn" data-rot="270" title="逆时针 90°">↺ 左转 90°</button>` +
+        `<button class="aa-imgeditor__btn" data-rot="90" title="顺时针 90°">↻ 右转 90°</button>` +
+        `<button class="aa-imgeditor__btn" data-rot="180">180°</button>` +
+        `<span class="aa-imgeditor__sep"></span>` +
+        `<button class="aa-imgeditor__btn" data-role="clearcrop">清除裁剪</button>` +
+        `<button class="aa-imgeditor__btn" data-role="reset">重置</button>` +
+      `</div>` +
+      `<div class="aa-imgeditor__stage"><canvas class="aa-imgeditor__canvas"></canvas></div>` +
+      `<div class="aa-imgeditor__foot">` +
+        `<span class="aa-imgeditor__hint">在图上拖出裁剪框；框内拖动平移，四角拖动缩放</span>` +
+        `<button class="aa-imgeditor__btn aa-imgeditor__btn--ghost" data-role="cancel">取消</button>` +
+        `<button class="aa-imgeditor__btn aa-imgeditor__btn--primary" data-role="save">保存并覆盖原图</button>` +
+      `</div>` +
+    `</div>`;
+  document.body.appendChild(mask);
+
+  const canvas = mask.querySelector(".aa-imgeditor__canvas");
+  const ctx = canvas.getContext("2d");
+
+  const editor = { mask, url, state, info, mime, origBuf, busy: false, onKey: null };
+  editorEls = editor;
+
+  // 旋转后的离屏画布：0/180 保留原尺寸，90/270 宽高互换
+  function rebuildRotated() {
+    const w = state.img.naturalWidth, h = state.img.naturalHeight;
+    const c = document.createElement("canvas");
+    if (state.rotation === 90 || state.rotation === 270) { c.width = h; c.height = w; }
+    else { c.width = w; c.height = h; }
+    const cctx = c.getContext("2d");
+    cctx.translate(c.width / 2, c.height / 2);
+    cctx.rotate(state.rotation * Math.PI / 180);
+    cctx.drawImage(state.img, -w / 2, -h / 2);
+    state.rotated = c; state.rotatedW = c.width; state.rotatedH = c.height;
+  }
+
+  function drawCrop(c) {
+    const s = state.scale, cr = state.crop;
+    const x = cr.x * s, y = cr.y * s, w = cr.w * s, h = cr.h * s;
+    c.fillStyle = "rgba(0,0,0,0.45)";
+    c.fillRect(0, 0, canvas.width, y);
+    c.fillRect(0, y + h, canvas.width, Math.max(0, canvas.height - y - h));
+    c.fillRect(0, y, x, h);
+    c.fillRect(x + w, y, Math.max(0, canvas.width - x - w), h);
+    c.strokeStyle = "#ffffff"; c.lineWidth = 1.5;
+    c.strokeRect(x, y, w, h);
+    c.fillStyle = "#ffffff";
+    const hs = 6;
+    [[x, y], [x + w, y], [x, y + h], [x + w, y + h]].forEach(([hx, hy]) => {
+      c.fillRect(hx - hs / 2, hy - hs / 2, hs, hs);
+    });
+  }
+
+  function render() {
+    const stage = mask.querySelector(".aa-imgeditor__stage");
+    const availW = Math.max(120, stage.clientWidth - 8);
+    const availH = Math.max(120, stage.clientHeight - 8);
+    state.scale = Math.min(availW / state.rotatedW, availH / state.rotatedH);
+    canvas.width = Math.round(state.rotatedW * state.scale);
+    canvas.height = Math.round(state.rotatedH * state.scale);
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(state.rotated, 0, 0, canvas.width, canvas.height);
+    if (state.crop) drawCrop(ctx);
+  }
+
+  function toRotated(ev) {
+    const rect = canvas.getBoundingClientRect();
+    return {
+      x: clampNum((ev.clientX - rect.left) / state.scale, 0, state.rotatedW),
+      y: clampNum((ev.clientY - rect.top) / state.scale, 0, state.rotatedH),
+    };
+  }
+
+  function pickHandle(p) {
+    const cr = state.crop; if (!cr) return null;
+    const s = state.scale;
+    const pts = {
+      tl: [cr.x, cr.y], tr: [cr.x + cr.w, cr.y],
+      bl: [cr.x, cr.y + cr.h], br: [cr.x + cr.w, cr.y + cr.h],
+    };
+    for (const k of Object.keys(pts)) {
+      const hx = pts[k][0] * s, hy = pts[k][1] * s;
+      if (Math.abs(p.x * s - hx) <= 10 && Math.abs(p.y * s - hy) <= 10) return k;
+    }
+    return null;
+  }
+
+  function inCrop(p) {
+    const cr = state.crop; if (!cr) return false;
+    return p.x >= cr.x && p.x <= cr.x + cr.w && p.y >= cr.y && p.y <= cr.y + cr.h;
+  }
+
+  function onMove(ev) {
+    const d = state.drag; if (!d) return;
+    const p = toRotated(ev);
+    if (d.mode === "new") {
+      const x1 = Math.min(d.start.x, p.x), y1 = Math.min(d.start.y, p.y);
+      const x2 = Math.max(d.start.x, p.x), y2 = Math.max(d.start.y, p.y);
+      state.crop = { x: x1, y: y1, w: x2 - x1, h: y2 - y1 };
+    } else if (d.mode === "move") {
+      const dx = p.x - d.start.x, dy = p.y - d.start.y;
+      state.crop = {
+        x: clampNum(d.orig.x + dx, 0, state.rotatedW - d.orig.w),
+        y: clampNum(d.orig.y + dy, 0, state.rotatedH - d.orig.h),
+        w: d.orig.w, h: d.orig.h,
+      };
+    } else if (d.mode === "resize") {
+      const o = d.orig;
+      let x1 = o.x, y1 = o.y, x2 = o.x + o.w, y2 = o.y + o.h;
+      if (d.handle === "tl") { x1 = p.x; y1 = p.y; }
+      else if (d.handle === "tr") { x2 = p.x; y1 = p.y; }
+      else if (d.handle === "bl") { x1 = p.x; y2 = p.y; }
+      else if (d.handle === "br") { x2 = p.x; y2 = p.y; }
+      x1 = clampNum(x1, 0, state.rotatedW); y1 = clampNum(y1, 0, state.rotatedH);
+      x2 = clampNum(x2, 0, state.rotatedW); y2 = clampNum(y2, 0, state.rotatedH);
+      state.crop = {
+        x: Math.min(x1, x2), y: Math.min(y1, y2),
+        w: Math.abs(x2 - x1), h: Math.abs(y2 - y1),
+      };
+    }
+    render();
+  }
+
+  function onUp() {
+    if (state.crop && (state.crop.w < 8 || state.crop.h < 8)) state.crop = null;
+    state.drag = null;
+    canvas.removeEventListener("mousemove", onMove);
+    canvas.removeEventListener("mouseup", onUp);
+    canvas.removeEventListener("mouseleave", onUp);
+    render();
+  }
+
+  canvas.addEventListener("mousedown", (ev) => {
+    if (editor.busy) return;
+    ev.preventDefault();
+    const p = toRotated(ev);
+    const handle = state.crop ? pickHandle(p) : null;
+    if (handle) {
+      state.drag = { mode: "resize", handle, start: p, orig: Object.assign({}, state.crop) };
+    } else if (state.crop && inCrop(p)) {
+      state.drag = { mode: "move", start: p, orig: Object.assign({}, state.crop) };
+    } else {
+      state.crop = { x: p.x, y: p.y, w: 0, h: 0 };
+      state.drag = { mode: "new", start: p, orig: null };
+    }
+    canvas.addEventListener("mousemove", onMove);
+    canvas.addEventListener("mouseup", onUp);
+    canvas.addEventListener("mouseleave", onUp);
+  });
+
+  mask.addEventListener("click", (ev) => {
+    const btn = ev.target.closest("button");
+    if (!btn) return;
+    const role = btn.getAttribute("data-role");
+    const rot = btn.getAttribute("data-rot");
+    if (rot) {
+      state.rotation = ((state.rotation + Number(rot)) % 360 + 360) % 360;
+      state.crop = null; // 旋转后旧裁剪框坐标系失效，清掉
+      rebuildRotated(); render();
+    } else if (role === "clearcrop") {
+      state.crop = null; render();
+    } else if (role === "reset") {
+      state.rotation = 0; state.crop = null;
+      rebuildRotated(); render();
+    } else if (role === "cancel" || role === "close") {
+      closeEditor();
+    } else if (role === "save") {
+      doSave();
+    }
+  });
+
+  const onKey = (ev) => { if (ev.key === "Escape") closeEditor(); };
+  document.addEventListener("keydown", onKey, true);
+  editorEls.onKey = onKey;
+
+  async function doSave() {
+    if (editor.busy) return;
+    editor.busy = true;
+    const saveBtn = mask.querySelector('[data-role="save"]');
+    if (saveBtn) saveBtn.disabled = true;
+    try {
+      const r = state.rotated;
+      let sx = 0, sy = 0, sw = r.width, sh = r.height;
+      if (state.crop && state.crop.w >= 8 && state.crop.h >= 8) {
+        sx = state.crop.x; sy = state.crop.y; sw = state.crop.w; sh = state.crop.h;
+      }
+      const out = document.createElement("canvas");
+      out.width = sw; out.height = sh;
+      const octx = out.getContext("2d");
+      if (mime === "image/jpeg") { octx.fillStyle = "#ffffff"; octx.fillRect(0, 0, sw, sh); }
+      octx.drawImage(r, sx, sy, sw, sh, 0, 0, sw, sh);
+
+      const blob = await new Promise((res) => out.toBlob(
+        res, mime, mime === "image/jpeg" ? 0.92 : undefined));
+      if (!blob) throw new Error("图片编码失败");
+      const ab = await blob.arrayBuffer();
+
+      // 备份原件（与改名功能同一备份根目录，不进 assets）
+      const bDir = path.join(backupRoot(), makeStampDirName());
+      if (!fs.existsSync(bDir)) fs.mkdirSync(bDir, { recursive: true });
+      fs.copyFileSync(info.abs, path.join(bDir, info.fileName));
+
+      try {
+        fs.writeFileSync(info.abs, Buffer.from(ab));
+      } catch (e) {
+        try { fs.writeFileSync(info.abs, origBuf); } catch (e2) { /* 还原也失败就保留现场 */ }
+        throw e;
+      }
+
+      refreshImgDisplay(info.fileName);
+      closeEditor();
+      showMessage(`已保存图片：${info.fileName}（原件已备份到 anchor-backup）`, 6000, "info");
+    } catch (e) {
+      showMessage("保存失败：" + ((e && e.message) || e), 8000, "error");
+      if (saveBtn) saveBtn.disabled = false;
+      editor.busy = false;
+    }
+  }
+
+  rebuildRotated();
+  requestAnimationFrame(render);
+}
+
 /* ============================ 下拉菜单 ============================ */
 
 const MENU_ICON_RENAME = `<svg viewBox="0 0 24 24" width="17" height="17" fill="none"
@@ -1069,6 +1399,9 @@ module.exports = class AttachmentAnchorPlugin extends Plugin {
 
   onload() {
     this._running = false;
+    // 思源弹出原生图片菜单前会发出 open-menu-image，回调里向全局菜单追加「编辑图片…」
+    this._onImageMenu = (e) => this.handleImageMenu(e && e.detail);
+    this.eventBus.on("open-menu-image", this._onImageMenu);
   }
 
   onLayoutReady() {
@@ -1088,12 +1421,42 @@ module.exports = class AttachmentAnchorPlugin extends Plugin {
 
   onunload() {
     closeMenu();
+    closeEditor();
     if (this._docRemember) {
       document.removeEventListener("mousedown", this._docRemember, true);
       document.removeEventListener("focusin", this._docRemember, true);
       this._docRemember = null;
     }
+    if (this._onImageMenu) {
+      this.eventBus.off("open-menu-image", this._onImageMenu);
+      this._onImageMenu = null;
+    }
     this._topBar = null;
+  }
+
+  // 原生图片菜单弹出前被调用：命中本地可编辑图片时，往全局菜单追加「编辑图片…」
+  // 其他情况一律不加项，也不拦截 / 不改动思源原生菜单
+  handleImageMenu(detail) {
+    if (!fs || !detail) return;
+    const el = detail.element;
+    const img = el && el.tagName === "IMG" ? el
+      : (el && el.querySelector ? el.querySelector("img") : null);
+    if (!img) return;
+    const info = localAssetFromImg(img);
+    if (!info || !RE_EDITABLE_IMG_EXT.test(info.fileName)) return;
+
+    let exists = false;
+    try { exists = fs.existsSync(info.abs) && fs.statSync(info.abs).isFile(); } catch (e) { exists = false; }
+    if (!exists) return;
+
+    const menu = window.siyuan && window.siyuan.menus && window.siyuan.menus.menu;
+    if (!menu || typeof menu.addItem !== "function") return;
+    menu.addItem({
+      id: "aa-edit-image",
+      icon: "iconImage",
+      label: "编辑图片…",
+      click: () => openImageEditor(info),
+    });
   }
 
   // 点图标 = 开/收菜单；菜单里再选做哪件事

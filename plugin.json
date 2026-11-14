@@ -2,7 +2,7 @@
   "name": "siyuan-plugin-attachment-kit",
   "author": "ttChen",
   "url": "https://github.com/taotaochen86/siyuan-plugin-attachment-kit",
-  "version": "0.6.5",
+  "version": "0.7.0",
   "minAppVersion": "3.1.0",
   "backends": [
     "windows",
@@ -18,8 +18,8 @@
     "zh_CN": "文档附件管家"
   },
   "description": {
-    "default": "One menu behind a top-bar icon, both chores scoped to the current document: rename the attachments of the current document to match their anchor texts (the SiYuan timestamp-random suffix is kept, and any link elsewhere that points at the same file follows along so nothing breaks), or export every attachment and image of the current document into a randomly named temp folder, numbered 001- in document order and opened automatically when done.",
-    "zh_CN": "顶栏图标弹出菜单，两件事都只作用于当前文档：① 按锚文本把当前文档里的附件改成锚文本里的名字（保留思源的时间戳-随机码；别的文档若引用了同一文件，链接自动跟着不走空）；② 一键把当前文档的全部附件和图片按正文顺序编号 001- 导出到随机命名的临时文件夹，导完自动打开。"
+    "default": "One menu behind a top-bar icon, scoped to the current document: rename attachments to match their anchor texts (timestamp-random suffix kept, cross-document links follow along), export every attachment and image into a numbered random temp folder, and add an \"Edit image…\" item to SiYuan's native image context menu to rotate 90°/180° or freehand-crop it in a built-in editor; saving overwrites the original file after an automatic backup.",
+    "zh_CN": "顶栏图标菜单，只作用于当前文档：① 按锚文本改附件名（保留时间戳-随机码，跨文档链接跟着不走空）；② 一键把全部附件和图片按正文顺序编号 001- 导出到随机临时文件夹；③ 在思源原生图片右键菜单追加「编辑图片…」，弹窗里左右旋转 90°、180° 或自由拖框裁剪，保存前自动备份原件，再覆盖回原文件。"
   },
   "readme": {
     "default": "README.md",
@@ -39,6 +39,12 @@
     "导出图片",
     "attachment",
     "anchor",
-    "export"
+    "export",
+    "图片",
+    "图片编辑",
+    "旋转",
+    "裁剪",
+    "rotate",
+    "crop"
   ]
 }
