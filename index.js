@@ -970,6 +970,77 @@ function refreshImgDisplay(fileName) {
    把「编辑图片…」追加进原生图片右键菜单（见插件类 handleImageMenu）；
    非本地 / 不可编辑格式 / 文件缺失时不加项，原生菜单保持原样、不被拦截。 */
 
+/* ============================ 附件链接右键：复制文件路径 ============================ */
+
+/**
+ * 从链接 href（data-href）解析本地 assets 文件。
+ * 只认本机 assets/ 路径（含本机思源服务的 /assets/...），外链 / 块引用 / 普通锚点返回 null。
+ * 返回 { fileName, abs }；abs 是磁盘绝对路径。
+ */
+function localAssetFromHref(href) {
+  let raw = String(href || "").trim();
+  if (!raw) return null;
+  if (/^https?:\/\//i.test(raw)) {
+    let host = "";
+    try { host = new URL(raw).host; } catch (e) { return null; }
+    if (!/^(127\.0\.0\.1|localhost|0\.0\.0\.0)(:\d+)?$/.test(host)) return null;
+    try { raw = new URL(raw).pathname; } catch (e) { return null; }
+  }
+  raw = raw.split("?")[0].split("#")[0];
+  raw = decodeAssetPath(raw);
+  if (!/^assets\//i.test(raw)) return null;
+  const fileName = raw.slice("assets/".length);
+  if (!fileName || /(^|[\\/])\.\.([\\/]|$)/.test(fileName)) return null;
+  return { fileName, abs: path.join(workspaceAssetsDir(), fileName) };
+}
+
+// 把纯文本写入剪贴板：优先用浏览器 clipboard，再退 Electron clipboard，最后用隐藏 textarea + execCommand
+async function copyTextToClipboard(text) {
+  try {
+    if (typeof navigator !== "undefined" && navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch (e) { /* 往下退 */ }
+  try {
+    const electron = require("electron");
+    const clip = electron && (electron.clipboard || (electron.default && electron.default.clipboard));
+    if (clip && typeof clip.writeText === "function") { clip.writeText(text); return true; }
+  } catch (e) { /* 往下退 */ }
+  try {
+    const prev = document.activeElement;
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.left = "-9999px";
+    ta.style.top = "0";
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    let ok = false;
+    try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
+    ta.remove();
+    if (prev && typeof prev.focus === "function") { try { prev.focus(); } catch (e) { /* ignore */ } }
+    if (ok) return true;
+  } catch (e) { /* ignore */ }
+  return false;
+}
+
+// 往原生右键菜单追加「复制文件路径」（图片菜单、附件链接菜单共用）
+function addCopyFilePathItem(menu, abs) {
+  menu.addItem({
+    id: "aa-copy-file-path",
+    icon: "iconCopy",
+    label: "复制文件路径",
+    click: async () => {
+      const ok = await copyTextToClipboard(abs);
+      if (ok) showMessage("已复制文件路径", 2500, "info");
+      else showMessage("复制失败，请重试", 4000, "error");
+    },
+  });
+}
+
 /* ---------- 图片编辑弹窗 ---------- */
 
 let editorEls = null;
@@ -1402,6 +1473,9 @@ module.exports = class AttachmentAnchorPlugin extends Plugin {
     // 思源弹出原生图片菜单前会发出 open-menu-image，回调里向全局菜单追加「编辑图片…」
     this._onImageMenu = (e) => this.handleImageMenu(e && e.detail);
     this.eventBus.on("open-menu-image", this._onImageMenu);
+    // 原生链接菜单弹出前会发出 open-menu-link，附件链接追加「复制文件路径」
+    this._onLinkMenu = (e) => this.handleLinkMenu(e && e.detail);
+    this.eventBus.on("open-menu-link", this._onLinkMenu);
   }
 
   onLayoutReady() {
@@ -1431,11 +1505,15 @@ module.exports = class AttachmentAnchorPlugin extends Plugin {
       this.eventBus.off("open-menu-image", this._onImageMenu);
       this._onImageMenu = null;
     }
+    if (this._onLinkMenu) {
+      this.eventBus.off("open-menu-link", this._onLinkMenu);
+      this._onLinkMenu = null;
+    }
     this._topBar = null;
   }
 
-  // 原生图片菜单弹出前被调用：命中本地可编辑图片时，往全局菜单追加「编辑图片…」
-  // 其他情况一律不加项，也不拦截 / 不改动思源原生菜单
+  // 原生图片菜单弹出前被调用：本地图片追加「编辑图片…」（可编辑格式且文件存在）和「复制文件路径」
+  // 网络图片不加项，也不拦截 / 不改动思源原生菜单
   handleImageMenu(detail) {
     if (!fs || !detail) return;
     const el = detail.element;
@@ -1443,20 +1521,37 @@ module.exports = class AttachmentAnchorPlugin extends Plugin {
       : (el && el.querySelector ? el.querySelector("img") : null);
     if (!img) return;
     const info = localAssetFromImg(img);
-    if (!info || !RE_EDITABLE_IMG_EXT.test(info.fileName)) return;
-
-    let exists = false;
-    try { exists = fs.existsSync(info.abs) && fs.statSync(info.abs).isFile(); } catch (e) { exists = false; }
-    if (!exists) return;
+    if (!info) return;
 
     const menu = window.siyuan && window.siyuan.menus && window.siyuan.menus.menu;
     if (!menu || typeof menu.addItem !== "function") return;
-    menu.addItem({
-      id: "aa-edit-image",
-      icon: "iconImage",
-      label: "编辑图片…",
-      click: () => openImageEditor(info),
-    });
+
+    let exists = false;
+    try { exists = fs.existsSync(info.abs) && fs.statSync(info.abs).isFile(); } catch (e) { exists = false; }
+    if (exists && RE_EDITABLE_IMG_EXT.test(info.fileName)) {
+      menu.addItem({
+        id: "aa-edit-image",
+        icon: "iconImage",
+        label: "编辑图片…",
+        click: () => openImageEditor(info),
+      });
+    }
+    addCopyFilePathItem(menu, info.abs);
+  }
+
+  // 原生链接菜单弹出前被调用：仅当链接指向本机 assets/ 文件时，追加「复制文件路径」
+  // 外链 / 块引用 / 普通链接不加项，不改动原生菜单
+  handleLinkMenu(detail) {
+    if (!detail) return;
+    const el = detail.element;
+    if (!el || !el.getAttribute) return;
+    const href = el.getAttribute("data-href") || el.getAttribute("href");
+    const info = localAssetFromHref(href);
+    if (!info) return;
+
+    const menu = window.siyuan && window.siyuan.menus && window.siyuan.menus.menu;
+    if (!menu || typeof menu.addItem !== "function") return;
+    addCopyFilePathItem(menu, info.abs);
   }
 
   // 点图标 = 开/收菜单；菜单里再选做哪件事
