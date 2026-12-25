@@ -30,12 +30,16 @@
  * 任何一步不过：还原已改的块、删掉新文件、保留旧文件。旧文件在改名成功前始终存在。
  */
 
-const { Plugin, showMessage, fetchSyncPost } = require("siyuan");
+const { Plugin, Setting, showMessage, fetchSyncPost } = require("siyuan");
 
 let fs = null;
 try { fs = require("fs"); } catch (e) { fs = null; }
 const path = require("path");
 const os = require("os");
+
+// 插件设置：存放在工作空间 data/storage/petal/siyuan-plugin-attachment-kit/settings.json
+const SETTINGS_FILE = "settings.json";
+const DEFAULT_SETTINGS = { directOpenAsset: true };
 
 /* ============================ 常量与工具 ============================ */
 
@@ -1027,6 +1031,22 @@ async function copyTextToClipboard(text) {
   return false;
 }
 
+// 直接调用系统默认程序打开本地附件，绕过思源主进程「使用默认程序打开」确认对话框
+async function openAssetDirect(abs) {
+  try {
+    const electron = require("electron");
+    const sh = electron && (electron.shell || (electron.default && electron.default.shell));
+    if (sh && typeof sh.openPath === "function") {
+      const err = await sh.openPath(abs);
+      if (!err) return true;
+      showMessage("打开附件失败：" + err, 5000, "error");
+      return false;
+    }
+  } catch (e) { /* ignore */ }
+  showMessage("打开附件失败，请用外部程序打开：" + abs, 5000, "error");
+  return false;
+}
+
 // 往原生右键菜单追加「复制文件路径」（图片菜单、附件链接菜单共用）
 function addCopyFilePathItem(menu, abs) {
   menu.addItem({
@@ -1468,14 +1488,49 @@ function showMenu(anchorEl, handlers) {
 
 module.exports = class AttachmentAnchorPlugin extends Plugin {
 
-  onload() {
+  async onload() {
     this._running = false;
+    try {
+      const saved = await this.loadData(SETTINGS_FILE);
+      this._settings = Object.assign({}, DEFAULT_SETTINGS, saved || {});
+    } catch (e) {
+      this._settings = Object.assign({}, DEFAULT_SETTINGS);
+    }
+    this.setupSetting();
     // 思源弹出原生图片菜单前会发出 open-menu-image，回调里向全局菜单追加「编辑图片…」
     this._onImageMenu = (e) => this.handleImageMenu(e && e.detail);
     this.eventBus.on("open-menu-image", this._onImageMenu);
     // 原生链接菜单弹出前会发出 open-menu-link，附件链接追加「复制文件路径」
     this._onLinkMenu = (e) => this.handleLinkMenu(e && e.detail);
     this.eventBus.on("open-menu-link", this._onLinkMenu);
+    // 单击本地附件链接：思源发出 open-asset 后，由插件直接打开，跳过自带确认框
+    this._onOpenAsset = (e) => this.handleOpenAsset(e);
+    this.eventBus.on("open-asset", this._onOpenAsset);
+  }
+
+  // 插件设置窗口：是否开启「单击附件链接直接打开（免确认）」
+  setupSetting() {
+    let checkbox = null;
+    this.setting = new Setting({
+      confirmCallback: async () => {
+        this._settings.directOpenAsset = !!(checkbox && checkbox.checked);
+        await this.saveData(SETTINGS_FILE, this._settings);
+        showMessage(this._settings.directOpenAsset ? "已开启：单击附件链接直接打开" : "已关闭：单击附件链接恢复思源确认", 2500, "info");
+      },
+    });
+    this.setting.addItem({
+      title: "单击附件链接直接打开（免确认）",
+      description: "开启后，单击本地附件链接直接用系统默认程序打开，不再弹出思源「使用默认程序打开」确认框；关闭后恢复思源自身行为。",
+      direction: "row",
+      createActionElement: () => {
+        const inp = document.createElement("input");
+        inp.type = "checkbox";
+        inp.className = "b3-switch fn__flex-center";
+        inp.checked = this._settings.directOpenAsset !== false;
+        checkbox = inp;
+        return inp;
+      },
+    });
   }
 
   onLayoutReady() {
@@ -1508,6 +1563,10 @@ module.exports = class AttachmentAnchorPlugin extends Plugin {
     if (this._onLinkMenu) {
       this.eventBus.off("open-menu-link", this._onLinkMenu);
       this._onLinkMenu = null;
+    }
+    if (this._onOpenAsset) {
+      this.eventBus.off("open-asset", this._onOpenAsset);
+      this._onOpenAsset = null;
     }
     this._topBar = null;
   }
@@ -1552,6 +1611,17 @@ module.exports = class AttachmentAnchorPlugin extends Plugin {
     const menu = window.siyuan && window.siyuan.menus && window.siyuan.menus.menu;
     if (!menu || typeof menu.addItem !== "function") return;
     addCopyFilePathItem(menu, info.abs);
+  }
+
+  // 单击本地附件链接被思源判定为「用默认程序打开」时：开启设置时拦截它自带的确认框，直接调用系统默认程序
+  handleOpenAsset(e) {
+    if (!e || !e.detail) return;
+    if (this._settings && this._settings.directOpenAsset === false) return;
+    if (e.detail.action !== "app") return;
+    const info = localAssetFromHref(e.detail.path);
+    if (!info) return;
+    e.preventDefault();
+    openAssetDirect(info.abs);
   }
 
   // 点图标 = 开/收菜单；菜单里再选做哪件事
